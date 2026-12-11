@@ -2,7 +2,7 @@
   "name": "pi-semantic-tool-titles",
   "version": "0.1.0",
   "license": "Unlicense",
-  "description": "Display bash and codemode summary in Pi tool call blocks.",
+  "description": "Display bash, PowerShell and codemode summaries in Pi tool call blocks.",
   "keywords": [
     "pi-package"
   ],
@@ -27,8 +27,8 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.7.0",
-    "@earendil-works/pi-tui": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.9.1",
+    "@earendil-works/pi-tui": "1.9.1",
     "@types/node": "^22",
     "typebox": "1.3.27",
     "typescript": "^5.9.3"

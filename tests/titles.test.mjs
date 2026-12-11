@@ -1,23 +1,29 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolve } from 'node:path';
-import { createBashToolDefinition } from '@earendil-works/pi-coding-agent';
+import { createBashToolDefinition, createPowerShellToolDefinition } from '@earendil-works/pi-coding-agent';
 import extension from '../extensions/pi-semantic-tool-titles/index.ts';
 import { findHeader } from '../extensions/pi-semantic-tool-titles/header.ts';
 
 const plain = { fg: (_token, text) => text, bold: text => text };
 const visible = component => component.render(100).map(line => line.trimEnd()).join('\n');
 const ctx = { cwd: process.cwd(), sessionManager: { getSessionId: () => 'test-id', getSessionFile: () => undefined } };
-function load({ active = ['bash'], source = 'builtin', settings = {}, start = true } = {}) {
+function load({ active = ['bash', 'powershell'], source = 'builtin', settings = {}, start = true, built = ['bash', 'powershell'] } = {}) {
   const hooks = {}, tools = [];
   let renderer;
+  const registered = name => tools.find(tool => tool.name === name);
   extension({ on: (name, fn) => hooks[name] = fn, registerTool: def => tools.push(def),
     registerToolRenderer: fn => renderer = fn, getActiveTools: () => active, getSettings: () => settings,
-    getAllTools: () => tools.length ? tools.map(tool => ({ ...tool, sourceInfo: { source: 'local', path: 'titles' } }))
-      : [{ name: 'bash', sourceInfo: { source, path: 'builtin:bash' } }],
+    // Registered tools shadow the built-in entry by name, as Pi's own registry does.
+    getAllTools: () => built.map(name => {
+      const tool = registered(name);
+      return tool ? { ...tool, sourceInfo: { source: 'local', path: 'titles' } }
+        : { name, sourceInfo: { source, path: `builtin:${name}` } };
+    }),
   });
   if (start) hooks.session_start({}, ctx);
-  return { hooks, tools, renderer, bashView: () => renderer('bash', () => tools[0]) };
+  const view = name => renderer(name, () => registered(name));
+  return { hooks, tools, renderer, bashView: () => view('bash'), powershellView: () => view('powershell') };
 }
 
 test('a pragma removes exactly its own line and preserves options, indentation and line endings', () => {
@@ -52,8 +58,29 @@ test('bash adds only description to the native schema; disabled or non-native ba
   assert.equal(load({ source: 'sdk' }).tools.length, 0);
 });
 
+test('powershell adds only description to the native schema', () => {
+  const tool = load().tools.find(entry => entry.name === 'powershell');
+  const base = createPowerShellToolDefinition(ctx.cwd);
+  const { description, ...properties } = tool.parameters.properties;
+  assert.equal(description.type, 'string');
+  assert.deepEqual({ ...tool.parameters, properties, required: tool.parameters.required.slice(1) }, base.parameters);
+  assert.equal(tool.parameters.required[0], 'description');
+  assert.deepEqual(tool.outputSchema, base.outputSchema);
+});
+
+test('both shells are wrapped independently and replaced or disabled ones are left alone', () => {
+  assert.deepEqual(load().tools.map(tool => tool.name), ['bash', 'powershell']);
+  const powershell = load({ active: ['powershell'] });
+  assert.deepEqual(powershell.tools.map(tool => tool.name), ['powershell']);
+  assert.equal(visible(powershell.powershellView().renderCall({ description: 'List', command: 'Get-ChildItem' }, plain, {})),
+    '▸ List (PS> Get-ChildItem)');
+  assert.deepEqual(load({ active: ['bash'], built: ['bash'] }).tools.map(tool => tool.name), ['bash']);
+  assert.equal(load({ active: ['powershell'], source: 'sdk' }).tools.length, 0);
+  assert.equal(load({ active: ['powershell'], built: ['read'] }).tools.length, 0);
+});
+
 test('reload restores saved titles before session_start and still titles new calls afterwards', () => {
-  const { hooks, tools, renderer, bashView } = load({ start: false });
+  const { hooks, tools, renderer, bashView } = load({ start: false, active: ['bash'] });
   const fallback = {}, base = { renderCall: () => fallback, renderResult: () => {} };
   const history = renderer('bash', () => base);
   const args = Object.freeze({ description: 'Show the directory', command: 'pwd' });
@@ -67,6 +94,23 @@ test('reload restores saved titles before session_start and still titles new cal
     assert.equal(visible(view.renderCall(args, plain, { expanded: true })), '▸ Show the directory\n$ pwd');
   }
   assert.equal(load({ start: false, source: 'sdk' }).renderer('bash', () => base), base);
+});
+
+test('powershell rows use the native PS> prompt in collapsed, expanded and timeout views', () => {
+  const powershell = load().powershellView();
+  const args = { description: 'List processes', command: 'Get-Process\n| Sort-Object' };
+  assert.equal(visible(powershell.renderCall(args, plain, {})), '▸ List processes (PS> Get-Process …)');
+  assert.equal(visible(powershell.renderCall(args, plain, { expanded: true })), '▸ List processes\nPS> Get-Process\n| Sort-Object');
+  const theme = { ...plain, fg: (token, text) => token === 'muted' ? `\x1b[90m${text}\x1b[39m` : text };
+  assert.ok(visible(powershell.renderCall({ ...args, timeout: 10 }, theme, {})).endsWith('\x1b[90m (timeout 10s)\x1b[39m'));
+  const row = powershell.renderCall({ description: 'Inspect', command: 'Get-Process' }, plain, {});
+  const line = width => { const lines = row.render(width); assert.equal(lines.length, 1); return lines[0].trimEnd(); };
+  assert.equal(line(20), '▸ Inspect (PS> Get…)');
+  assert.equal(line(17), '▸ Inspect');
+  assert.equal(line(16), '▸ Inspect');
+  assert.equal(line(8), '▸ Inspe…');
+  assert.equal(visible(powershell.renderCall({ description: 'Inspect' }, plain, { expanded: true })), '▸ Inspect');
+  assert.equal(visible(powershell.renderCall({ timeout: 10 }, plain, { expanded: true })), 'PS> ... (timeout 10s)');
 });
 
 test('bash handles partial input, reuses the row, shows full commands on expansion and escapes controls', () => {
@@ -136,17 +180,17 @@ test('native execution retains current cwd, shell prefix, structured result and 
   const [bash] = load({ settings: { shellCommandPrefix: 'SEMANTIC_CHECK=ok' } }).tools;
   const execCtx = { ...ctx, cwd: resolve('tests') };
   let updates = 0;
-  const args = { command: 'printf "%s:%s" "$SEMANTIC_CHECK" "$PWD"', timeout: 3, description: 'Display the working directory' };
+  const args = { command: 'printf "%s:%s" "$SEMANTIC_CHECK" "$(pwd -W 2>/dev/null || pwd)"', timeout: 3, description: 'Display the working directory' };
   const result = await bash.execute('test', args, undefined, () => updates++, execCtx);
   assert.ok(updates > 0);
   assert.equal(result.structuredContent.exit_code, 0);
-  assert.equal(result.structuredContent.output, 'ok:' + execCtx.cwd);
+  assert.equal(result.structuredContent.output, 'ok:' + execCtx.cwd.replaceAll('\\', '/'));
   await assert.rejects(bash.execute('test', args, AbortSignal.abort(), undefined, execCtx));
 });
 
 test('codemode composes renderers, handles both input shapes, and never changes the executable source', () => {
   const { renderer, tools } = load();
-  assert.deepEqual(tools.map(tool => tool.name), ['bash']);
+  assert.deepEqual(tools.map(tool => tool.name), ['bash', 'powershell']);
   const fallback = {}, previous = { renderCall: (_args, _theme, context) => { assert.equal(context.lastComponent, undefined); return fallback; }, renderResult() {} };
   assert.equal(renderer('read', () => previous), previous);
   const resolved = renderer('codemode', () => previous);
@@ -183,6 +227,19 @@ test('a closing parenthesis or trailing whitespace alone does not imply omitted 
   assert.equal(shell('pwd\r\n\t'), '$ pwd');
   assert.equal(shell('pwd\r\n\necho done'), '$ pwd …');
   assert.equal(shell('\npwd'), '$ …');
+});
+
+test('nested PowerShell calls get titles while other nested calls stay untouched', () => {
+  const { renderer } = load();
+  const call = Object.freeze({ name: 'powershell', args: JSON.stringify({ description: 'List processes', command: 'Get-Process\n| Sort-Object', timeout: 10 }), status: 'ok' });
+  const other = Object.freeze({ name: 'read', args: '{"description":"List"}' });
+  const result = Object.freeze({ content: [], details: Object.freeze({ calls: Object.freeze([call, other]) }) });
+  const native = { renderResult: view => view };
+  const render = renderer('codemode', () => native).renderResult;
+  assert.equal(render(result, { expanded: false }, plain, ctx).details.calls[0].args, '▸ List processes (PS> Get-Process …) {"timeout":10}');
+  assert.equal(render(result, { expanded: true }, plain, ctx).details.calls[0].args, '▸ List processes\n    PS> Get-Process\n| Sort-Object {"timeout":10}');
+  assert.equal(render(result, { expanded: false }, plain, ctx).details.calls[1], other);
+  assert.equal(call.args, JSON.stringify({ description: 'List processes', command: 'Get-Process\n| Sort-Object', timeout: 10 }));
 });
 
 test('nested bash titles decorate only the native result view, during streaming and on expansion', () => {

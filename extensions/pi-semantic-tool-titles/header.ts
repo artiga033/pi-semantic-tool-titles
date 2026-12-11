@@ -22,7 +22,7 @@ function linePreview(line: string, source: string, end: number): string {
 	return first ? `${first} …` : "…";
 }
 
-export function bashPreview(command: string): string {
+export function shellPreview(command: string): string {
 	const lf = command.indexOf("\n");
 	if (lf < 0) return displayCode(command);
 	const end = lf > 0 && command[lf - 1] === "\r" ? lf - 1 : lf;
